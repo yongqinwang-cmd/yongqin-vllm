@@ -125,6 +125,7 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
         ),
         cache_config=SimpleNamespace(
             prefix_cache_retention_interval=None,
+            prefix_cache_max_tokens=None,
             kv_cache_layout=KVCacheLayout.BLHNC.name,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
         ),
@@ -248,6 +249,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         ),
         cache_config=SimpleNamespace(
             prefix_cache_retention_interval=None,
+            prefix_cache_max_tokens=None,
             enable_prefix_caching=False,
             kv_cache_layout=KVCacheLayout.BLNHC.name,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLNHC,
@@ -866,6 +868,7 @@ def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
+            prefix_cache_max_tokens=None,
             kv_cache_layout=KVCacheLayout.BLHNC.name,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
         ),

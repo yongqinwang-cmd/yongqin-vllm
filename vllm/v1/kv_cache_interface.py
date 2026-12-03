@@ -868,6 +868,8 @@ class KVCacheConfig:
 
     Resolved across workers before scheduler projection and worker initialization.
     """
+    prefix_cache_max_tokens: int | None = None
+    """Maximum leading tokens admitted to or read from local prefix caches."""
 
     def __post_init__(self) -> None:
         self.needs_kv_cache_zeroing = (

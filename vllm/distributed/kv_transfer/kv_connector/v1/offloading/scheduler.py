@@ -591,7 +591,10 @@ class OffloadingConnectorScheduler:
                 max_hit_size_tokens = min(
                     max_hit_size_tokens, len(offload_keys) * tokens_per_chunk
                 )
-                if req_status.max_load_tokens is not None:
+                if (
+                    req_status.max_load_tokens is not None
+                    or self.config.prefix_cache_max_tokens is not None
+                ):
                     max_hit_size_tokens = round_down(
                         max_hit_size_tokens, tokens_per_chunk
                     )
@@ -729,6 +732,7 @@ class OffloadingConnectorScheduler:
         req_status: RequestOffloadState,
         max_num_new_tokens: int | None = None,
     ) -> int | None:
+        max_num_new_tokens = req_status.max_new_load_tokens(max_num_new_tokens)
         complete_hit, full_attention_hit_boundary = self._lookup_complete_chunks(
             req_status, max_num_new_tokens
         )

@@ -11,8 +11,13 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.core.test_prefix_caching import make_kv_cache_manager, make_request
+from tests.v1.core.test_prefix_caching import (
+    make_kv_cache_config,
+    make_kv_cache_manager,
+    make_request,
+)
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.distributed.kv_events import BlockRemoved
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.model_executor.layers.mamba.checkpoint import (
     compute_mamba_prefill_checkpoints,
@@ -24,6 +29,7 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     get_group_id,
     init_none_hash,
+    maybe_convert_block_hash,
     resolve_cache_hit_alignment_tokens,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -107,6 +113,8 @@ def make_full_mamba_manager(
     num_speculative_blocks: int = 0,
     num_prefill_checkpoint_blocks: int = 0,
     num_hash_lookahead_tokens: int = 0,
+    prefix_cache_max_tokens: int | None = None,
+    enable_kv_cache_events: bool = False,
 ):
     mamba_group = new_kv_cache_group(
         ["mamba"],
@@ -127,6 +135,7 @@ def make_full_mamba_manager(
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
+        prefix_cache_max_tokens=prefix_cache_max_tokens,
         kv_cache_groups=[
             new_kv_cache_group(
                 ["full"],
@@ -152,7 +161,110 @@ def make_full_mamba_manager(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        enable_kv_cache_events=enable_kv_cache_events,
     )
+
+
+@pytest.mark.parametrize(
+    "prefix_cache_max_tokens,expected_hit",
+    [(None, 6), (6, 6), (0, 0)],
+)
+@pytest.mark.parametrize("dcp_world_size,num_hash_lookahead_tokens", [(1, 0), (4, 1)])
+def test_prefix_cache_max_tokens_bounds_local_and_connector_lookups(
+    prefix_cache_max_tokens,
+    expected_hit,
+    dcp_world_size,
+    num_hash_lookahead_tokens,
+):
+    manager = make_full_mamba_manager(
+        dcp_world_size=dcp_world_size,
+        prefix_cache_max_tokens=prefix_cache_max_tokens,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+    )
+    producer = make_request(
+        "producer",
+        [0, 0, 1, 1, 2, 2, 3],
+        2,
+        sha256,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+    )
+    assert manager.allocate_slots(producer, 6) is not None
+    manager.free(producer)
+    manager.new_step_starts()
+
+    consumer = make_request(
+        "consumer",
+        [0, 0, 1, 1, 2, 2, 3, 3],
+        2,
+        sha256,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+    )
+    _, regular_hit, _ = manager.get_computed_blocks(consumer)
+    _, connector_hit, _, _ = manager.get_computed_blocks_for_connector(consumer)
+
+    assert regular_hit == expected_hit
+    assert connector_hit == expected_hit
+
+
+def test_prefix_cache_max_tokens_bounds_probe_extend_and_admission():
+    kv_cache_config = make_kv_cache_config(4, 8)
+    kv_cache_config.prefix_cache_max_tokens = 4
+    manager = make_kv_cache_manager(
+        kv_cache_config,
+        max_model_len=128,
+        enable_caching=True,
+        hash_block_size=4,
+    )
+    producer = make_request("producer", list(range(12)), 4, sha256)
+    assert manager.allocate_slots(producer, 12) is not None
+    single_type_manager = manager.coordinator.single_type_managers[0]
+    assert single_type_manager.num_cached_block[producer.request_id] == 3
+    assert producer.num_tokens == 12
+    manager.free(producer)
+    manager.new_step_starts()
+
+    consumer = make_request("consumer", list(range(13)), 4, sha256)
+    assert manager.get_num_cached_tokens(consumer) == 4
+    assert manager.extend_cached_prefix(consumer, 0) == 4
+    assert manager.extend_cached_prefix(consumer, 8) == 8
+
+
+def test_prefix_cache_max_tokens_evicts_overwritten_mutable_full_block():
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
+        hash_block_size=16,
+        full_block_size=16,
+        mamba_block_size=64,
+        num_blocks=64,
+        num_prefill_checkpoint_blocks=1,
+        prefix_cache_max_tokens=160,
+        enable_kv_cache_events=True,
+    )
+    request = make_request("producer", list(range(230)), 16, sha256)
+    assert manager.allocate_slots(request, 160) is not None
+    state_block = manager.get_blocks(request.request_id).blocks[1][2]
+    old_hash = request.block_hashes[144 // 16 - 1]
+    assert manager.block_pool.cache_partial_block(
+        request, state_block, 144, 1, 64, replace_existing_hashes=True
+    )
+    assert manager.block_pool.get_cached_block(old_hash, [1]) == [state_block]
+    old_ref_cnt = state_block.ref_cnt
+    manager.take_events()
+
+    request.num_computed_tokens = 160
+    manager.new_step_starts()
+    assert manager.allocate_slots(request, 70) is not None
+
+    assert manager.get_blocks(request.request_id).blocks[1][2] is state_block
+    assert state_block.ref_cnt == old_ref_cnt
+    assert manager.block_pool.get_cached_block(old_hash, [1]) is None
+    removed_hashes = {
+        block_hash
+        for event in manager.take_events()
+        if isinstance(event, BlockRemoved)
+        for block_hash in event.block_hashes
+    }
+    assert maybe_convert_block_hash(old_hash) in removed_hashes
 
 
 @pytest.mark.parametrize(

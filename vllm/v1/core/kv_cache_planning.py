@@ -527,6 +527,7 @@ def get_kv_cache_config_from_groups(
             prefix_cache_retention_interval=(
                 vllm_config.cache_config.prefix_cache_retention_interval
             ),
+            prefix_cache_max_tokens=vllm_config.cache_config.prefix_cache_max_tokens,
         )
 
     if vllm_config.attention_config.hisparse_config is not None:
@@ -589,6 +590,7 @@ def get_kv_cache_config_from_groups(
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),
+        prefix_cache_max_tokens=vllm_config.cache_config.prefix_cache_max_tokens,
     )
 
 

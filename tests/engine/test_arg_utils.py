@@ -746,6 +746,7 @@ def test_prefix_cache_default():
     engine_args = EngineArgs.from_cli_args(args=args)
     assert engine_args.enable_prefix_caching is None
     assert engine_args.prefix_cache_retention_interval == 0
+    assert engine_args.prefix_cache_max_tokens is None
 
     # with flag to turn it on.
     args = parser.parse_args(["--enable-prefix-caching"])
@@ -760,6 +761,11 @@ def test_prefix_cache_default():
     args = parser.parse_args(["--prefix-cache-retention-interval", "64"])
     engine_args = EngineArgs.from_cli_args(args=args)
     assert engine_args.prefix_cache_retention_interval == 64
+
+    for cap in (0, 64):
+        args = parser.parse_args(["--prefix-cache-max-tokens", str(cap)])
+        engine_args = EngineArgs.from_cli_args(args=args)
+        assert engine_args.prefix_cache_max_tokens == cap
 
 
 @pytest.mark.parametrize(

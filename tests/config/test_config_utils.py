@@ -360,6 +360,7 @@ def test_cache_config_default_block_size():
 def test_cache_config_hash_ignores_prefix_cache_retention_interval():
     base_hash = hash_config(CacheConfig())
     assert hash_config(CacheConfig(prefix_cache_retention_interval=64)) == base_hash
+    assert hash_config(CacheConfig(prefix_cache_max_tokens=64)) == base_hash
 
 
 def test_model_config_hash_ignores_renderer_and_quantization_validation(tmp_path):

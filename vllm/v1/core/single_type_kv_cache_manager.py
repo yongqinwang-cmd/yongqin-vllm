@@ -2554,6 +2554,17 @@ class MambaManager(SingleTypeKVCacheManager):
             replay_boundaries=replay_boundaries,
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
+        limit = self.block_pool.prefix_cache_max_tokens
+        if limit is not None:
+            for idx in range(
+                max(num_cached_blocks_before, limit // self.block_size),
+                num_cached_blocks_after,
+            ):
+                # Promotion can overwrite a shorter recurrent state. Remove its
+                # old key before publishing the checkpoint this chunk produced.
+                block = self.req_to_blocks[request.request_id][idx]
+                if block.block_hash is not None:
+                    self.block_pool._maybe_evict_cached_block(block)
         if self.prefix_caching:
             partial_hash = self._cache_partial_tail_block(
                 request, num_tokens, retention_interval=retention_interval
@@ -2991,6 +3002,7 @@ class HiSparseSourceManager(FullAttentionManager):
             ),
             medium=MEDIUM_CPU,
             event_owner=device_pool,
+            prefix_cache_max_tokens=device_pool.prefix_cache_max_tokens,
         )
         self._null_block = self.block_pool.null_block
 

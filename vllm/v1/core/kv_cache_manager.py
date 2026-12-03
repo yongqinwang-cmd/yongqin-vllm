@@ -261,6 +261,10 @@ class KVCacheManager:
         """Whether a local prefix cache lookup may be run for this request."""
         return self.enable_caching and request.prefix_cache_hit_limit != 0
 
+    def _bound_prefix_depth(self, length: int) -> int:
+        limit = self.block_pool.prefix_cache_max_tokens
+        return length if limit is None else min(length, limit)
+
     def get_num_cached_tokens(self, request: Request) -> int:
         """How many of a request's tokens are already in the prefix cache.
 
@@ -278,8 +282,9 @@ class KVCacheManager:
         if not self.prefix_cache_lookup_enabled(request):
             return 0
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
+        max_cache_hit_length = self._bound_prefix_depth(request.num_tokens - 1)
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes, max_cache_hit_length
         )
         return num_computed_tokens
 
@@ -293,7 +298,8 @@ class KVCacheManager:
         block_size = self.block_pool.hash_block_size
         block_hashes = request.block_hashes
         # The last token is always recomputed.
-        max_blocks = min(len(block_hashes), (request.num_tokens - 1) // block_size)
+        max_cache_hit_length = self._bound_prefix_depth(request.num_tokens - 1)
+        max_blocks = min(len(block_hashes), max_cache_hit_length // block_size)
         num_blocks = num_tokens // block_size
         while num_blocks < max_blocks and self.block_pool.get_cached_block(
             block_hashes[num_blocks], self.prefix_probe_group_ids
@@ -348,7 +354,9 @@ class KVCacheManager:
         # the single last token, because allocate_slots() requires
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
-        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        max_cache_hit_length = self._bound_prefix_depth(
+            request.get_max_cache_hit_length(max_cache_hit_length)
+        )
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length, request.num_tokens
@@ -409,7 +417,9 @@ class KVCacheManager:
         if not self.prefix_cache_lookup_enabled(request):
             return self.empty_kv_cache_blocks, 0, 0, False
 
-        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        max_cache_hit_length = self._bound_prefix_depth(
+            request.get_max_cache_hit_length(max_cache_hit_length)
+        )
         fa_group_id = coordinator.full_attention_group_id
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens

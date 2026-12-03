@@ -27,6 +27,7 @@ def test_prefix_caching_from_cli():
         "V1 turns on prefix caching by default."
     )
     assert vllm_config.cache_config.prefix_cache_retention_interval == 0
+    assert vllm_config.cache_config.prefix_cache_max_tokens is None
 
     # Turn it off possible with flag.
     args = parser.parse_args(["--no-enable-prefix-caching"])
@@ -59,6 +60,10 @@ def test_prefix_caching_from_cli():
     args = parser.parse_args(["--prefix-cache-retention-interval", "64"])
     vllm_config = EngineArgs.from_cli_args(args=args).create_engine_config()
     assert vllm_config.cache_config.prefix_cache_retention_interval == 64
+
+    args = parser.parse_args(["--prefix-cache-max-tokens", "64"])
+    vllm_config = EngineArgs.from_cli_args(args=args).create_engine_config()
+    assert vllm_config.cache_config.prefix_cache_max_tokens == 64
 
 
 @pytest.mark.skipif(_xxhash is None, reason="xxhash not installed")

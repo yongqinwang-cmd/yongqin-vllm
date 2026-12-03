@@ -12,6 +12,19 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+## Limiting prefix-cache depth
+
+`--prefix-cache-max-tokens N` lets requests reuse KV for up to the first `N`
+tokens from the local prefix cache and native `OffloadingConnector` combined.
+For example, with a limit of 32,768 and 24,576 tokens already available locally,
+the native offloader can supply up to 8,192 more. Alignment, checkpoint retention
+and eviction can yield a shorter hit.
+
+Omit the flag for unbounded reuse. Zero disables prefix reads and new writes on
+these tiers. Every request still processes its full prompt and generated sequence
+within the model context window. Other connectors manage their own transfer
+policies.
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.

@@ -135,6 +135,7 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
         medium: str = MEDIUM_GPU,
+        prefix_cache_max_tokens: int | None = None,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
@@ -142,6 +143,7 @@ class BlockPool:
         self.enable_caching = enable_caching
         self.hash_block_size = hash_block_size
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+        self.prefix_cache_max_tokens = prefix_cache_max_tokens
         self._weak_self = weakref.ref(self)
         # All kv-cache blocks.
         self.blocks: list[KVCacheBlock] = [
@@ -237,13 +239,19 @@ class BlockPool:
         """
         if num_cached_blocks >= num_full_blocks:
             return
+        if block_mask is not None:
+            assert len(block_mask) == num_full_blocks - num_cached_blocks
+        if self.prefix_cache_max_tokens is not None:
+            num_full_blocks = min(
+                num_full_blocks, self.prefix_cache_max_tokens // block_size
+            )
+            if num_cached_blocks >= num_full_blocks:
+                return
         new_full_blocks = blocks[num_cached_blocks:num_full_blocks]
-        assert block_mask is None or len(block_mask) == len(new_full_blocks)
         block_hashes = resolve_block_hashes(
             request.block_hashes, self.hash_block_size, block_size
         )
 
-        new_block_hashes = block_hashes[num_cached_blocks:]
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
@@ -255,7 +263,7 @@ class BlockPool:
             # We skip null blocks here.
             if blk.is_null or (block_mask is not None and not block_mask[i]):
                 continue
-            block_hash = new_block_hashes[i]
+            block_hash = block_hashes[num_cached_blocks + i]
             num_hash_tokens = (num_cached_blocks + i + 1) * block_size
 
             # Update and added the full block to the cache.
@@ -501,6 +509,15 @@ class BlockPool:
 
         """
         if block.is_null:
+            return None
+
+        if (
+            self.prefix_cache_max_tokens is not None
+            and num_tokens > self.prefix_cache_max_tokens
+        ):
+            if replace_existing_hashes:
+                removed_hashes = self._remove_cached_block_hashes(block)
+                self._emit_block_removed_events(removed_hashes)
             return None
 
         assert block_size % self.hash_block_size == 0

@@ -111,6 +111,7 @@ class SchedulerOffloadConfig(NamedTuple):
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
+    prefix_cache_max_tokens: int | None = None
 
     @property
     def supports_handoff(self) -> bool:
@@ -245,6 +246,7 @@ class SchedulerOffloadConfig(NamedTuple):
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
+            prefix_cache_max_tokens=vllm_config.cache_config.prefix_cache_max_tokens,
         )
 
 
@@ -326,6 +328,13 @@ class RequestOffloadState:
                 self.req.request_id,
                 self.max_offload_tokens,
             )
+        if self.config.prefix_cache_max_tokens is not None:
+            if self.max_offload_tokens is None:
+                self.max_offload_tokens = self.config.prefix_cache_max_tokens
+            else:
+                self.max_offload_tokens = min(
+                    self.max_offload_tokens, self.config.prefix_cache_max_tokens
+                )
 
     def update_offload_keys(self) -> None:
         for group_config, group_state in zip(
@@ -378,6 +387,13 @@ class RequestOffloadState:
         if self.config.offload_prompt_only:
             num = min(num, self.req.num_prompt_tokens)
         return num
+
+    def max_new_load_tokens(self, bound: int | None = None) -> int | None:
+        cap = self.config.prefix_cache_max_tokens
+        if cap is None:
+            return bound
+        remaining = max(0, cap - self.num_locally_computed_tokens)
+        return remaining if bound is None else min(bound, remaining)
 
     def register_boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
         hash_idx = boundary_tokens // self.config.tokens_per_hash - 1

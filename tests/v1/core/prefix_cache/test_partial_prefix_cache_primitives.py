@@ -533,3 +533,81 @@ def test_partial_block_promotes_to_direct_full_block_hash(dcp_world_size: int):
     )
     assert pool.get_cached_block(promoted_full_hash, [kv_cache_group_id]) == [blocks[1]]
     assert pool.get_cached_block(partial_hash, [kv_cache_group_id]) is None
+
+
+def test_prefix_cache_max_tokens_preserves_masked_publication_positions():
+    pool = BlockPool(
+        num_gpu_blocks=4,
+        enable_caching=True,
+        hash_block_size=2,
+        enable_kv_cache_events=True,
+        prefix_cache_max_tokens=13,
+    )
+    req = make_request("bounded", list(range(18)), 2, sha256)
+    blocks = pool.get_new_blocks(3)
+
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=3,
+        block_size=6,
+        kv_cache_group_id=0,
+        block_mask=[False, True, True],
+    )
+
+    assert pool.get_cached_block(boundary_hash(req, 2, 6), [0]) is None
+    assert pool.get_cached_block(boundary_hash(req, 2, 12), [0]) == [blocks[1]]
+    assert pool.get_cached_block(boundary_hash(req, 2, 18), [0]) is None
+    assert [block.ref_cnt for block in blocks] == [1, 1, 1]
+    [event] = pool.take_events()
+    assert isinstance(event, BlockStored)
+    assert event.token_ids == list(range(12))
+    assert event.block_hashes == [
+        kv_cache_utils.maybe_convert_block_hash(boundary_hash(req, 2, 12))
+    ]
+
+
+@pytest.mark.parametrize("replace_existing_hashes", [False, True])
+def test_partial_prefix_cap_preserves_only_immutable_aliases(
+    replace_existing_hashes: bool,
+):
+    pool = BlockPool(
+        num_gpu_blocks=2,
+        enable_caching=True,
+        hash_block_size=2,
+        enable_kv_cache_events=True,
+        prefix_cache_max_tokens=8,
+    )
+    req = make_request("bounded", list(range(10)), 2, sha256)
+    block = pool.get_new_blocks(1)[0]
+    old_hash = boundary_hash(req, 2, 8)
+    assert pool.cache_partial_block(req, block, 8, 0, 6)
+    pool.take_events()
+
+    assert (
+        pool.cache_partial_block(
+            req,
+            block,
+            10,
+            0,
+            6,
+            replace_existing_hashes=replace_existing_hashes,
+        )
+        is None
+    )
+
+    cached = pool.get_cached_block(old_hash, [0])
+    assert pool.get_cached_block(boundary_hash(req, 2, 10), [0]) is None
+    events = pool.take_events()
+    if replace_existing_hashes:
+        assert cached is None
+        assert len(events) == 1
+        assert isinstance(events[0], BlockRemoved)
+        assert events[0].block_hashes == [
+            kv_cache_utils.maybe_convert_block_hash(old_hash)
+        ]
+    else:
+        assert cached == [block]
+        assert events == []
+    assert req.num_tokens == 10

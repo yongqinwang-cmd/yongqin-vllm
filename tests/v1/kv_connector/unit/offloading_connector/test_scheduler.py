@@ -267,7 +267,9 @@ def test_swa_offload_window_covers_unaligned_hit(
         num_hash_lookahead_tokens=0,
         speculative_config=None,
         cache_config=SimpleNamespace(
-            enable_prefix_caching=True, prefix_cache_retention_interval=None
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=None,
+            prefix_cache_max_tokens=None,
         ),
         parallel_config=SimpleNamespace(world_size=1, decode_context_parallel_size=1),
     )
@@ -751,6 +753,60 @@ def test_aligned_boundary_store_uses_exact_source_with_partial_tail():
     assert src_spec.block_ids.tolist() == [98]
     assert src_spec.group_sizes == [0, 1]
     assert src_spec.block_indices == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "prefix_cache_max_tokens,request_max_offload_tokens,expected_boundaries",
+    [
+        (0, None, ()),
+        (16, None, (16,)),
+        (20, None, (16,)),
+        (24, 12, ()),
+        (24, 16, (16,)),
+    ],
+)
+def test_prefix_cache_max_tokens_filters_handoff_stores(
+    prefix_cache_max_tokens,
+    request_max_offload_tokens,
+    expected_boundaries,
+):
+    scheduler = _make_partial_tail_scheduler(
+        change_config=lambda config: config._replace(
+            prefix_cache_max_tokens=prefix_cache_max_tokens
+        )
+    )
+    params = (
+        {"max_offload_tokens": request_max_offload_tokens}
+        if request_max_offload_tokens is not None
+        else None
+    )
+    request = _make_partial_tail_request(scheduler, kv_transfer_params=params)
+    req_status = scheduler._req_status["req"]
+    req_status.group_states[0].block_ids[:] = [11, 12]
+    req_status.group_states[1].block_ids[:] = [0, 21]
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger: generate_store_output(keys)
+    )
+
+    output = SimpleNamespace(
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={"req": [(1, 98, 16), (1, 99, 28)]},
+        )
+    )
+    jobs = _partial_tail_store_jobs(scheduler, output)
+
+    actual_boundaries = {
+        req_status.req_context.get_offload_key_position(key)
+        for job_id in jobs
+        for key in scheduler._job_statuses[job_id].keys
+    }
+    assert actual_boundaries == set(expected_boundaries)
+    if not jobs:
+        _as_mock(scheduler.manager.prepare_store).assert_not_called()
+        assert scheduler._block_id_to_pending_jobs == {}
+    assert request.num_tokens == request.num_prompt_tokens == 30
 
 
 def test_aligned_boundary_store_maps_sparse_group_id_to_dense_transfer_slot():
@@ -1438,6 +1494,52 @@ def test_max_load_tokens_caps_tokens_beyond_gpu_prefix():
 
     assert scheduler.get_num_new_matched_tokens(request, 16) == (8, True)
     assert scheduler._req_status["req"].partial_tail_boundary == 24
+
+
+@pytest.mark.parametrize(
+    "cap,local_tokens,max_load_tokens,expected",
+    [
+        (0, 0, None, 0),
+        (16, 0, None, 16),
+        (20, 0, None, 20),
+        (24, 16, None, 8),
+        (20, 16, None, 4),
+        (24, 16, 4, 4),
+        (16, 16, None, 0),
+    ],
+)
+def test_prefix_cache_max_tokens_caps_host_lookup(
+    cap, local_tokens, max_load_tokens, expected
+):
+    scheduler = _make_partial_tail_scheduler(
+        change_config=lambda config: config._replace(prefix_cache_max_tokens=cap)
+    )
+    params = (
+        {"max_load_tokens": max_load_tokens} if max_load_tokens is not None else None
+    )
+    request = _make_partial_tail_request(scheduler, kv_transfer_params=params)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(request, local_tokens) == (
+        expected,
+        bool(expected),
+    )
+    assert scheduler._req_status["req"].partial_tail_boundary == (
+        local_tokens + expected if expected and expected % 16 else None
+    )
+
+
+def test_prefix_cache_max_tokens_caps_resumed_host_lookup():
+    scheduler = _make_partial_tail_scheduler(
+        change_config=lambda config: config._replace(prefix_cache_max_tokens=24)
+    )
+    request = _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (24, True)
+    _as_mock(scheduler.manager.lookup).reset_mock()
+    assert scheduler.get_num_new_matched_tokens(request, 24) == (0, False)
+    _as_mock(scheduler.manager.lookup).assert_not_called()
 
 
 def _hybrid_lookup(stored: set[OffloadKey]):
@@ -3581,7 +3683,9 @@ def test_req_context_counts_live_until_request_finished(registered):
     )
     request_ref = weakref.ref(request)
     scheduler = object.__new__(OffloadingConnectorScheduler)
-    scheduler.config = SimpleNamespace(kv_group_configs=())
+    scheduler.config = SimpleNamespace(
+        kv_group_configs=(), prefix_cache_max_tokens=None
+    )
     scheduler.manager = MagicMock(spec=OffloadingManager)
     scheduler._events_tracker = SimpleNamespace(on_new_request=lambda *_: None)
     scheduler._step_region = None
@@ -6629,6 +6733,49 @@ def test_max_load_tokens_limits_external_load(request_runner, async_scheduling: 
     )
 
     runner.manager.lookup.assert_not_called()
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize(
+    "prefix_cache_max_tokens,expected_offsets",
+    [(0, ()), (8, (0, 1))],
+)
+def test_prefix_cache_max_tokens_native_offload_round_trip(
+    request_runner,
+    async_scheduling,
+    prefix_cache_max_tokens,
+    expected_offsets,
+):
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=32,
+        async_scheduling=async_scheduling,
+        prefix_cache_max_tokens=prefix_cache_max_tokens,
+    )
+    token_ids = list(range(12))
+
+    def store_output(keys, req_context, trigger):
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = store_output
+    runner.new_request(token_ids=token_ids)
+    producer = runner.scheduler.requests[str(runner.req_id)]
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=expected_offsets,
+    )
+    assert producer.num_tokens == 13
+
+    assert runner.scheduler.reset_prefix_cache()
+    runner.manager.prepare_store.side_effect = store_output
+    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.new_request(token_ids=token_ids)
+    consumer = runner.scheduler.requests[str(runner.req_id)]
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=expected_offsets,
+    )
+    assert consumer.num_tokens == 13
 
 
 # ---------------------------------------------------------------------------

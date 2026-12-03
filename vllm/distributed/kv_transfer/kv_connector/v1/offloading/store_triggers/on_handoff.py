@@ -156,6 +156,9 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 num_hash_lookahead_tokens=self._config.num_hash_lookahead_tokens,
                 alignment_tokens=cache_hit_alignment,
             )
+            max_boundary = req_status.num_offloadable_tokens(req.num_prompt_tokens)
+            if boundary > max_boundary:
+                continue
             entries = [entry for entry in entries if entry[2] == boundary]
             if not entries:
                 continue
@@ -165,13 +168,8 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                     self._config.kv_group_configs, req_status.group_states
                 )
             }
-            max_boundary = min(
-                req.num_prompt_tokens,
-                req_status.max_offload_tokens or req.num_prompt_tokens,
-            )
             assert boundary > 0
             assert boundary % self._config.tokens_per_hash == 0
-            assert boundary <= max_boundary
 
             cow_blocks = {group_idx: block_id for group_idx, block_id, _ in entries}
             assert self._cow_source_groups.issubset(cow_blocks)
